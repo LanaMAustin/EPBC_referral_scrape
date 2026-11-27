@@ -24,8 +24,8 @@ jobs:
           distribution: temurin
           java-version: '21'
 
-       - name: Check Chrome
-         run: |
+      - name: Check Chrome
+        run: |
           ls -l /usr/bin/google-chrome*
           google-chrome --version
 
