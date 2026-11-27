@@ -24,12 +24,10 @@ jobs:
           distribution: temurin
           java-version: '21'
 
-      - name: Install Google Chrome
-        run: |
-          wget -q -O - https://dl.google.com/linux/linux_signing_key.pub | sudo apt-key add -
-          echo "deb [arch=amd64] http://dl.google.com/linux/chrome/deb/ stable main" | sudo tee /etc/apt/sources.list.d/google-chrome.list
-          sudo apt-get update
-          sudo apt-get install -y google-chrome-stable
+       - name: Check Chrome
+         run: |
+          ls -l /usr/bin/google-chrome*
+          google-chrome --version
 
       - name: Install system dependencies
         run: |
