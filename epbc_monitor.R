@@ -1,10 +1,6 @@
 # ============================================================================
 # EPBC Monitoring System - GitHub Actions Version
-# Version 4.0 - Simplified output (no HTML dependencies)
-# ============================================================================
-
-# ============================================================================
-# SETUP
+# Version 5.0 - Paginated scraping with seen-URL tracking
 # ============================================================================
 
 library(chromote)
@@ -62,85 +58,166 @@ CONFIG <- list(
     stringsAsFactors = FALSE
   ),
 
-  download_folder    = "epbc_pdfs",
-  tracking_file      = "data/processed_referrals.csv",
-  output_folder      = "output"
+  download_folder = "epbc_pdfs",
+  tracking_file   = "data/processed_referrals.csv",
+  seen_file       = "data/seen_urls.csv",
+  output_folder   = "output",
+  portal_url      = "https://epbcpublicportal.environment.gov.au/open-for-comments/"
 )
 
 # ============================================================================
-# FUNCTION 1: Scrape EPBC URLs
+# SEEN-URL TRACKING
 # ============================================================================
 
-scrape_epbc_urls_simple <- function() {
+load_seen_urls <- function() {
+  if (file.exists(CONFIG$seen_file)) {
+    read.csv(CONFIG$seen_file, stringsAsFactors = FALSE)$url
+  } else {
+    character()
+  }
+}
 
+save_seen_urls <- function(urls) {
+  dir <- dirname(CONFIG$seen_file)
+  if (!dir.exists(dir)) dir.create(dir, recursive = TRUE)
+  write.csv(data.frame(url = unique(urls), stringsAsFactors = FALSE),
+            CONFIG$seen_file, row.names = FALSE)
+}
+
+# ============================================================================
+# FUNCTION 1: Paginated scrape of referral URLs
+# ============================================================================
+
+extract_referral_links <- function(html_content) {
+  parsed <- read_html(html_content)
+  hrefs  <- parsed %>% html_nodes("a") %>% html_attr("href")
+  texts  <- parsed %>% html_nodes("a") %>% html_text(trim = TRUE)
+
+  keep  <- !is.na(hrefs) & grepl("project-decision", hrefs, ignore.case = TRUE)
+  empty <- data.frame(url = character(), link_text = character(),
+                      type = character(), extracted_at = as.POSIXct(character()),
+                      stringsAsFactors = FALSE)
+  if (!any(keep)) return(empty)
+
+  df <- data.frame(href = hrefs[keep], text = texts[keep], stringsAsFactors = FALSE)
+  df <- df[order(df$text == ""), ]          # prefer links that have visible text
+  df <- df[!duplicated(df$href), ]
+
+  full <- ifelse(grepl("^http", df$href), df$href,
+          ifelse(grepl("^/", df$href),
+                 paste0("https://epbcpublicportal.environment.gov.au", df$href),
+                 paste0("https://epbcpublicportal.environment.gov.au/", df$href)))
+
+  text <- ifelse(df$text == "", sub(".*id=", "", df$href), df$text)
+
+  data.frame(url = full, link_text = text, type = "project",
+             extracted_at = Sys.time(), stringsAsFactors = FALSE)
+}
+
+wait_for_links <- function(b, timeout = 30) {
+  start <- Sys.time()
+  while (as.numeric(difftime(Sys.time(), start, units = "secs")) < timeout) {
+    n <- b$Runtime$evaluate(
+      'document.querySelectorAll("a[href*=\\"project-decision\\"]").length'
+    )$result$value
+    if (!is.null(n) && n > 0) return(TRUE)
+    Sys.sleep(1)
+  }
+  FALSE
+}
+
+wait_for_page <- function(b, target, timeout = 15) {
+  start <- Sys.time()
+  while (as.numeric(difftime(Sys.time(), start, units = "secs")) < timeout) {
+    active <- b$Runtime$evaluate(
+      'var a = document.querySelector(".jquery-bootstrap-pagination li.active a"); a ? a.getAttribute("data-page") : ""'
+    )$result$value
+    if (identical(as.character(active), as.character(target))) return(TRUE)
+    Sys.sleep(1)
+  }
+  FALSE
+}
+
+click_next_page <- function(b, target_page) {
+  js <- paste0('
+    (function(target) {
+      var root = document.querySelector(".jquery-bootstrap-pagination");
+      if (!root) return "none";
+      function off(a) {
+        var li = a.closest("li");
+        return a.getAttribute("aria-disabled") === "true" ||
+               (li && /disabled/.test(li.className || ""));
+      }
+      var link = root.querySelector("a[data-page=\\"" + target + "\\"]");
+      if (link && !off(link)) { link.click(); return "clicked"; }
+      var links = Array.from(root.querySelectorAll("a"));
+      var nxt = links.find(function(a) {
+        var t = a.textContent.trim().toLowerCase();
+        var l = (a.getAttribute("aria-label") || "").toLowerCase();
+        return (t === "next" || t === ">" || t === "\\u203a" || t === "\\u00bb" ||
+                l.indexOf("next") >= 0) && !off(a);
+      });
+      if (nxt) { nxt.click(); return "clicked"; }
+      return "none";
+    })(', target_page, ')')
+  b$Runtime$evaluate(js)$result$value
+}
+
+scrape_epbc_urls_paginated <- function(seen_urls = character(),
+                                       full_scan = FALSE,
+                                       max_pages = 20) {
   cat("Starting Chrome session...\n")
   b <- ChromoteSession$new()
 
   tryCatch({
-    cat("Navigating to EPBC portal...\n")
-    b$Page$navigate("https://epbcpublicportal.environment.gov.au/open-for-comments/")
+    b$Page$navigate(CONFIG$portal_url)
     b$Page$loadEventFired()
-    Sys.sleep(10)
 
-    cat("Loading dynamic content...\n")
-    b$Runtime$evaluate("window.scrollTo(0, document.body.scrollHeight);")
-    Sys.sleep(6)
+    if (!wait_for_links(b)) {
+      cat("No referral links appeared on page 1\n")
+      return(NULL)
+    }
+    Sys.sleep(2)
 
-    html_result  <- b$Runtime$evaluate("document.documentElement.outerHTML")
-    html_content <- html_result$result$value
-    parsed_page  <- read_html(html_content)
+    all_links <- NULL
+    prev_urls <- character()
 
-    all_links  <- parsed_page %>% html_nodes("a") %>% html_attr("href")
-    link_texts <- parsed_page %>% html_nodes("a") %>% html_text(trim = TRUE)
+    for (page in 1:max_pages) {
+      html  <- b$Runtime$evaluate("document.documentElement.outerHTML")$result$value
+      links <- extract_referral_links(html)
+      cat("Page", page, "- referral links found:", nrow(links), "\n")
 
-    valid_indices <- !is.na(all_links) & all_links != "" & all_links != "#"
-    clean_links   <- all_links[valid_indices]
-    clean_texts   <- link_texts[valid_indices]
+      # Stop if the page did not change (the click failed)
+      if (page > 1 && setequal(links$url, prev_urls)) {
+        cat("Page did not change - stopping.\n")
+        break
+      }
+      prev_urls <- links$url
+      all_links <- rbind(all_links, links)
 
-    relevant_indices <- grepl("project|referral|proposal|comment|detail", clean_links, ignore.case = TRUE) |
-      grepl("project|referral|proposal|comment|view|details", clean_texts, ignore.case = TRUE)
+      # Stop once a whole page is already processed (unless doing a full scan)
+      if (!full_scan && nrow(links) > 0 && all(links$url %in% seen_urls)) {
+        cat("Page", page, "has only already-processed referrals - stopping.\n")
+        break
+      }
 
-    relevant_urls  <- clean_links[relevant_indices]
-    relevant_texts <- clean_texts[relevant_indices]
+      if (page == max_pages) break
 
-    unique_indices <- !duplicated(relevant_urls)
-    relevant_urls  <- relevant_urls[unique_indices]
-    relevant_texts <- relevant_texts[unique_indices]
+      res <- click_next_page(b, page + 1)
+      if (!identical(res, "clicked")) {
+        cat("No next page found - reached the end.\n")
+        break
+      }
+      if (!wait_for_page(b, page + 1)) {
+        cat("Page", page + 1, "did not become active - continuing anyway.\n")
+      }
+      Sys.sleep(2)
+    }
 
-    full_urls <- ifelse(
-      grepl("^http", relevant_urls),
-      relevant_urls,
-      ifelse(
-        grepl("^/", relevant_urls),
-        paste0("https://epbcpublicportal.environment.gov.au", relevant_urls),
-        paste0("https://epbcpublicportal.environment.gov.au/", relevant_urls)
-      )
-    )
-
-    link_types <- ifelse(
-      grepl("project",  full_urls, ignore.case = TRUE), "project",
-      ifelse(
-        grepl("referral", full_urls, ignore.case = TRUE), "referral",
-        ifelse(
-          grepl("proposal", full_urls, ignore.case = TRUE), "proposal",
-          ifelse(
-            grepl("comment", full_urls, ignore.case = TRUE), "comment",
-            "other"
-          )
-        )
-      )
-    )
-
-    results <- data.frame(
-      url          = full_urls,
-      link_text    = relevant_texts,
-      type         = link_types,
-      extracted_at = Sys.time(),
-      stringsAsFactors = FALSE
-    )
-
-    cat("Found", nrow(results), "relevant URLs\n")
-    return(results)
+    if (is.null(all_links)) return(NULL)
+    all_links <- all_links[!duplicated(all_links$url), ]
+    cat("Total referral links collected:", nrow(all_links), "\n")
+    return(all_links)
 
   }, error = function(e) {
     cat("Error occurred:", e$message, "\n")
@@ -154,19 +231,7 @@ scrape_epbc_urls_simple <- function() {
 # FUNCTION 2: Find PDF on referral page
 # ============================================================================
 
-find_pdf_with_chromote <- function(referral_url_or_df, epbc_number_or_row = NULL) {
-
-  if (is.data.frame(referral_url_or_df)) {
-    urls_df    <- referral_url_or_df
-    row_number <- ifelse(is.null(epbc_number_or_row), 1, epbc_number_or_row)
-    if (row_number > nrow(urls_df)) stop("Row number exceeds dataframe size")
-    referral_url <- urls_df$url[row_number]
-    epbc_number  <- urls_df$link_text[row_number]
-  } else {
-    referral_url <- referral_url_or_df
-    epbc_number  <- epbc_number_or_row
-    if (is.null(epbc_number)) stop("epbc_number is required when passing individual URL")
-  }
+find_pdf_with_chromote <- function(referral_url, epbc_number) {
 
   message("Looking for PDF with browser: ", epbc_number)
   b <- ChromoteSession$new()
@@ -176,21 +241,19 @@ find_pdf_with_chromote <- function(referral_url_or_df, epbc_number_or_row = NULL
     b$Page$loadEventFired()
     Sys.sleep(5)
 
-    html_result  <- b$Runtime$evaluate("document.documentElement.outerHTML")
-    html_content <- html_result$result$value
+    html_content <- b$Runtime$evaluate("document.documentElement.outerHTML")$result$value
 
     pdf_pattern <- "_entity/sharepointdocumentlocation/[^\"'\\s]+\\?file=[^\"'\\s]*\\.pdf[^\"'\\s]*"
     pdf_matches <- str_extract_all(html_content, pdf_pattern)[[1]]
 
     if (length(pdf_matches) > 0) {
       clean_path <- sub("^/", "", pdf_matches[1])
-      pdf_url    <- paste0("https://epbcpublicportal.environment.gov.au/", clean_path)
       message("Found PDF")
-      return(pdf_url)
+      return(paste0("https://epbcpublicportal.environment.gov.au/", clean_path))
     }
 
     message("No PDF found")
-    return(NULL)
+    return(NA_character_)
 
   }, finally = {
     b$close()
@@ -198,20 +261,19 @@ find_pdf_with_chromote <- function(referral_url_or_df, epbc_number_or_row = NULL
 }
 
 # ============================================================================
-# FUNCTION 3: Process all PDFs
+# FUNCTION 3: Process all referral pages
 # ============================================================================
 
 process_all_pdfs <- function(urls_df) {
-  urls_df$pdf_url <- NA
+  urls_df$pdf_url <- NA_character_
 
-  for (i in 1:nrow(urls_df)) {
+  for (i in seq_len(nrow(urls_df))) {
     tryCatch({
       message(paste("Processing row", i, "of", nrow(urls_df)))
-      urls_df$pdf_url[i] <- find_pdf_with_chromote(urls_df, i)
+      urls_df$pdf_url[i] <- find_pdf_with_chromote(urls_df$url[i], urls_df$link_text[i])
       Sys.sleep(2)
     }, error = function(e) {
       message("Error processing row ", i, ": ", e$message)
-      urls_df$pdf_url[i] <- NA
     })
   }
 
@@ -232,7 +294,7 @@ download_pdfs_for_search <- function(urls_df, download_folder = CONFIG$download_
   successful_downloads <- 0
   failed_downloads     <- 0
 
-  for (i in 1:nrow(urls_df)) {
+  for (i in seq_len(nrow(urls_df))) {
 
     if (is.na(urls_df$pdf_url[i])) {
       message("Row ", i, " (", urls_df$link_text[i], "): No PDF URL - skipping")
@@ -266,7 +328,7 @@ download_pdfs_for_search <- function(urls_df, download_folder = CONFIG$download_
 
     }, error = function(e) {
       message("Error downloading ", urls_df$link_text[i], ": ", e$message)
-      failed_downloads <- failed_downloads + 1
+      failed_downloads <<- failed_downloads + 1
     })
   }
 
@@ -493,7 +555,7 @@ search_trigger_species <- function(trigger_species_df = CONFIG$trigger_species,
 }
 
 # ============================================================================
-# FUNCTION 7: Load processed referrals
+# FUNCTIONS 7-9: Tracking of processed referrals
 # ============================================================================
 
 load_processed_referrals <- function() {
@@ -517,19 +579,11 @@ load_processed_referrals <- function() {
   }
 }
 
-# ============================================================================
-# FUNCTION 8: Save processed referrals
-# ============================================================================
-
 save_processed_referrals <- function(processed_df) {
   data_dir <- dirname(CONFIG$tracking_file)
   if (!dir.exists(data_dir)) dir.create(data_dir, recursive = TRUE)
   write.csv(processed_df, CONFIG$tracking_file, row.names = FALSE)
 }
-
-# ============================================================================
-# FUNCTION 9: Identify new referrals
-# ============================================================================
 
 identify_new_referrals <- function(current_results, processed_referrals) {
   if (nrow(current_results) == 0) {
@@ -554,9 +608,7 @@ identify_new_referrals <- function(current_results, processed_referrals) {
 
 create_text_output <- function(referrals_df, output_folder = CONFIG$output_folder) {
 
-  if (!dir.exists(output_folder)) {
-    dir.create(output_folder, recursive = TRUE)
-  }
+  if (!dir.exists(output_folder)) dir.create(output_folder, recursive = TRUE)
 
   output_file <- file.path(output_folder, "new_epbc_referrals.txt")
 
@@ -573,7 +625,7 @@ create_text_output <- function(referrals_df, output_folder = CONFIG$output_folde
     header <- c(
       paste("EPBC Referrals Update -", format(Sys.Date(), "%d %B %Y")),
       paste("Found", nrow(referrals_df), "new referral(s) with trigger species"),
-      paste("Note: referrals are open for comment for 10 business days"),
+      "Note: referrals are open for comment for 10 business days",
       "",
       paste(rep("-", 80), collapse = ""),
       sprintf("%-20s %-40s %-15s", "Referral Number", "Trigger Species", "Impact Type"),
@@ -610,15 +662,30 @@ run_epbc_monitoring <- function() {
     }
   }
 
-  # Load previously processed referrals
   processed_referrals <- load_processed_referrals()
   cat("Loaded", nrow(processed_referrals), "previously processed referrals\n")
 
-  # Step 1: Scrape EPBC URLs
+  seen_urls <- load_seen_urls()
+  cat("Loaded", length(seen_urls), "previously seen referral URLs\n")
+
+  full_scan <- identical(Sys.getenv("FULL_SCAN"), "true")
+  cat("Full scan:", full_scan, "\n")
+
+  # Step 1: Scrape referral URLs (all pages needed)
   cat("\n1. Scraping EPBC referral URLs...\n")
-  urls <- scrape_epbc_urls_simple()
-  if (is.null(urls) || nrow(urls) == 0) stop("Failed to scrape URLs from EPBC portal")
-  cat("Found", nrow(urls), "URLs\n")
+  urls <- scrape_epbc_urls_paginated(seen_urls = seen_urls, full_scan = full_scan)
+  if (is.null(urls)) stop("Failed to scrape URLs from EPBC portal")
+
+  urls <- urls[!urls$url %in% seen_urls, ]
+  cat("New referrals to process:", nrow(urls), "\n")
+
+  if (nrow(urls) == 0) {
+    cat("Nothing new to process.\n")
+    create_text_output(data.frame(referral_number = character(),
+                                  trigger_species = character(),
+                                  impact_type     = character()))
+    return(invisible(NULL))
+  }
 
   # Step 2: Find PDF URLs
   cat("\n2. Finding PDF URLs for each referral...\n")
@@ -639,6 +706,9 @@ run_epbc_monitoring <- function() {
     urls_df            = urls_with_pdfs
   )
   cat("Found", nrow(current_results), "referrals with trigger species\n")
+
+  # Mark referrals as seen (only those whose PDF was found, so failures retry)
+  save_seen_urls(c(seen_urls, urls_with_pdfs$url[!is.na(urls_with_pdfs$pdf_url)]))
 
   # Step 5: Identify new referrals
   cat("\n5. Identifying new referrals...\n")
@@ -668,7 +738,6 @@ run_epbc_monitoring <- function() {
     save_processed_referrals(updated_processed)
     cat("Updated tracking file with", nrow(new_referrals), "new referrals\n")
     cat("\nALERT: New referrals found!\n")
-
   } else {
     cat("\nNo new referrals found.\n")
   }
