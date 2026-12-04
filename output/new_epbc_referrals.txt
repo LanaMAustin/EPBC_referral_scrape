@@ -1,12 +1,3 @@
 EPBC Referrals Update - 04 December 2026
-Found 5 new referral(s) with trigger species
-Note: referrals are open for comment for 10 business days
 
---------------------------------------------------------------------------------
-Referral Number      Trigger Species                          Impact Type    
---------------------------------------------------------------------------------
-2026/10751           Carnaby's Black-Cockatoo, Forest Red-Tailed Black-Cockatoo Direct & Indirect
-2026/10774           Carnaby's Black-Cockatoo, Forest Red-Tailed Black-Cockatoo, Baudin's Black-Cockatoo Direct & Indirect
-2026/10779           Swift Parrot                             Direct         
-2026/10780           Plains-Wanderer                          Direct & Indirect
-2026/10783           Carnaby's Black-Cockatoo                 Direct & Indirect
+No new referrals containing trigger species found.
