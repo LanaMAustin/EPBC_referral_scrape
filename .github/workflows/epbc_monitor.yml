@@ -106,4 +106,5 @@ jobs:
           git config --local user.name "github-actions[bot]"
           git add data output
           git diff --staged --quiet || git commit -m "EPBC monitor run: $(date +'%Y-%m-%d')"
+          git pull --rebase origin main
           git push
